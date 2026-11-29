@@ -1,0 +1,110 @@
+# What each ApplicationSet's Applications may deploy, and where (ADR 0051). A project is the boundary
+# Argo CD enforces: a source or a kind not listed here fails to sync, whatever git says.
+# Wave -1: the projects exist before the ApplicationSets that use them.
+#
+# Argo CD's own default project allows everything, so it's emptied here: no Application of ours uses it,
+# and none can land in it.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: default
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: Unused, and allows nothing
+  sourceRepos: []
+  destinations: []
+  clusterResourceWhitelist: []
+  namespaceResourceBlacklist:
+    - group: "*"
+      kind: "*"
+---
+# The operators, each in its own namespace (deploy/argocd/apps/platform.yaml). An operator installs
+# cluster-wide objects by nature (its CRDs and webhooks, its RBAC), which is as much power as the
+# cluster has: changes here get a code owner's review (.github/CODEOWNERS on deploy/).
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: platform
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: The operators under the services, in their own namespaces
+  sourceRepos:
+    - https://github.com/levtovhaim/rarebit.git # their values (the "$values" source)
+    - https://traefik.github.io/charts
+    - https://cloudnative-pg.github.io/charts
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: traefik
+    - server: https://kubernetes.default.svc
+      namespace: cnpg-system
+  clusterResourceWhitelist:
+    - group: apiextensions.k8s.io
+      kind: CustomResourceDefinition
+    - group: admissionregistration.k8s.io
+      kind: MutatingWebhookConfiguration
+    - group: admissionregistration.k8s.io
+      kind: ValidatingWebhookConfiguration
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRole
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRoleBinding
+    - group: networking.k8s.io
+      kind: IngressClass
+    - group: ""
+      kind: Namespace # their own, which Argo CD creates (CreateNamespace)
+---
+# What the platform puts into the app namespace: the namespace itself and the Postgres cluster, nothing else.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: rarebit-platform
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: The app namespace and its Postgres cluster (deploy/platform/namespace, deploy/platform/postgres)
+  sourceRepos:
+    - https://github.com/levtovhaim/rarebit.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: rarebit
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+  namespaceResourceWhitelist:
+    - group: postgresql.cnpg.io
+      kind: Cluster
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: rarebit
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: The services, from the shared chart (deploy/argocd/apps/services.yaml)
+  sourceRepos:
+    - https://github.com/levtovhaim/rarebit.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: rarebit
+  # Nothing cluster-wide, and only the kinds the shared chart renders (deploy/charts/service).
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - group: apps
+      kind: Deployment
+    - group: batch
+      kind: Job
+    - group: ""
+      kind: Service
+    - group: ""
+      kind: ServiceAccount
+    - group: networking.k8s.io
+      kind: Ingress
+    - group: policy
+      kind: PodDisruptionBudget

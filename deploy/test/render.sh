@@ -13,6 +13,7 @@ root="$(cd "$here/../.." && pwd)"
 chart="$root/deploy/charts/service"
 apps="$root/deploy/apps"
 envs="$root/deploy/envs"
+projects="$root/deploy/argocd/apps/projects.yaml"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 pass=0
@@ -100,11 +101,59 @@ for env in "${environments[@]}"; do
   # An environment's folders name services in deploy/apps; it deploys every service there, with its
   # own layers where it has them (docs/runbooks/eks.md).
   while IFS= read -r d; do
+    [ "$d" = platform ] && continue
     [ -d "$apps/$d" ] || bad "deploy/envs/$env/$d isn't a service in deploy/apps"
+    # Argo CD skips a layer it can't find (ignoreMissingValueFiles), so a misnamed one would vanish quietly.
+    while IFS= read -r file; do
+      [[ $file == values.yaml || $file == image-tags.yaml ]] ||
+        bad "deploy/envs/$env/$d/$file: a service's layers are values.yaml and image-tags.yaml only"
+    done < <(find "$envs/$env/$d" -mindepth 1 -printf '%f\n')
   done < <(find "$envs/$env" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
+  # Its add-ons (deploy/argocd/apps/platform.yaml), files with no code-owner exception (.github/CODEOWNERS).
+  # The platform ApplicationSet pastes their values into an Application, so each is held to a strict form:
+  # names and namespaces as Kubernetes writes them, a project that allows that namespace, and either a
+  # chart from one of that project's repositories, exactly pinned, with values in deploy/platform/<addon>/,
+  # or a folder of manifests in deploy/platform/.
+  assert "$env/platform: add-on files only, no folders" \
+    test -z "$([ -d "$envs/$env/platform" ] && find "$envs/$env/platform" -mindepth 1 -type d)"
+  for f in "$envs/$env"/platform/*.yaml; do
+    [ -e "$f" ] || continue
+    id="$env/platform/$(basename "$f")"
+    addon="$(yq '.addon' "$f")"
+    project="$(yq '.appProject' "$f")"
+    assert "$id: names its add-on, namespace, project and whether to create the namespace" \
+      yq -e 'has("addon") and has("namespace") and has("appProject") and (.createNamespace | tag == "!!bool")' "$f"
+    # The matrix merges these keys with the cluster generator's own (name, server, project, metadata...),
+    # and the cluster's win: a file's "project" was replaced by the cluster's empty one. Only these keys.
+    assert "$id: only the keys the platform ApplicationSet reads" \
+      yq -e '(keys - ["addon", "namespace", "appProject", "createNamespace", "chart", "manifests"]) | length == 0' "$f"
+    assert "$id: the add-on is named after its file" test "$addon.yaml" = "$(basename "$f")"
+    assert "$id: the add-on and namespace are Kubernetes names" \
+      yq -e '(.addon | test("^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$")) and (.namespace | test("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"))' "$f"
+    assert "$id: no service has the add-on's name" test ! -d "$apps/$addon"
+    assert "$id: project $project is platform or rarebit-platform" bash -c "[[ '$project' =~ ^(platform|rarebit-platform)\$ ]]"
+    assert "$id: project $project allows namespace $(yq '.namespace' "$f")" bash -c \
+      "yq 'select(.metadata.name == \"$project\") | .spec.destinations[].namespace' '$projects' | grep -qx \"\$(yq '.namespace' '$f')\""
+    assert "$id: a chart or a folder of manifests, not both" \
+      yq -e '(has("chart") and (has("manifests") | not)) or (has("manifests") and (has("chart") | not))' "$f"
+    if [ "$(yq 'has("chart")' "$f")" = true ]; then
+      assert "$id: the chart's repository is one of project $project's" bash -c \
+        "yq 'select(.metadata.name == \"$project\") | .spec.sourceRepos[]' '$projects' | grep -qxF \"\$(yq '.chart.repoURL' '$f')\""
+      assert "$id: the chart's name is a chart name" yq -e '.chart.name | test("^[a-z0-9][a-z0-9-]*$")' "$f"
+      assert "$id: the chart's version is exact" bash -c "[[ \"\$(yq '.chart.version' '$f')\" =~ ^[0-9]+\.[0-9]+\.[0-9]+\$ ]]"
+      assert "$id: its values are in deploy/platform/$addon/values.yaml" test -f "$root/deploy/platform/$addon/values.yaml"
+    else
+      assert "$id: its manifests are a folder in deploy/platform/" bash -c \
+        "m=\"\$(yq '.manifests' '$f')\"; [[ \$m =~ ^deploy/platform/[a-z0-9-]+\$ ]] && [ -d '$root'/\"\$m\" ]"
+    fi
+  done
   for svc in "${services[@]}"; do
     tags="$envs/$env/$svc/image-tags.yaml"
-    if ours "$svc"; then
+    if ours "$svc" && [ "$env" = kind ]; then
+      # kind runs images built from the checkout, which its bootstrap passes to Argo CD (ADR 0052): a
+      # digest from one machine means nothing on another.
+      assert "kind/$svc: no image-tags.yaml (kind's images come from its bootstrap)" test ! -e "$tags"
+    elif ours "$svc"; then
       # A promotion changes only this file (CLAUDE.md → Conventions), and it has no code owner: it may
       # hold an image tag and nothing else.
       if [ -f "$tags" ]; then
@@ -125,6 +174,27 @@ for env in "${environments[@]}"; do
     assert "$env: validator and validator-migrate run the same image" \
       test "$(yq '.image.tag' "$envs/$env/validator/image-tags.yaml" 2>/dev/null)" = "$(yq '.image.tag' "$envs/$env/validator-migrate/image-tags.yaml" 2>/dev/null)"
   fi
+done
+
+# The promotion lane has no code owner (.github/CODEOWNERS), so its file name may appear in one place
+# only: deploy/envs/<env>/<service>/image-tags.yaml, for a service in deploy/apps.
+while IFS= read -r f; do
+  rel="${f#"$envs"/}"
+  svc="$(cut -d/ -f2 <<<"$rel")"
+  if [[ $rel =~ ^[a-z0-9-]+/[a-z0-9-]+/image-tags\.yaml$ ]] && [ "$svc" != platform ] && [ -d "$apps/$svc" ]; then
+    pass=$((pass + 1))
+  else
+    bad "deploy/envs/$rel: an image-tags.yaml outside deploy/envs/<env>/<service>/"
+  fi
+done < <(find "$envs" -name image-tags.yaml | sort)
+# kind's registry is for kind only.
+assert "localhost:5001 appears only under deploy/envs/kind" \
+  test -z "$(grep -rlF 'localhost:5001' "$apps" "$envs" | grep -v "^$envs/kind/")"
+# What holds state is never deleted by Argo CD (ADR 0051): not by a prune, not with its Application.
+for f in "$root/deploy/platform/namespace/namespace.yaml" "$root/deploy/platform/postgres/cluster.yaml"; do
+  assert "${f#"$root"/}: Argo CD never deletes it (Delete=false, Prune=false)" bash -c \
+    "yq '.metadata.annotations[\"argocd.argoproj.io/sync-options\"]' '$f' | tr ',' '\n' | grep -qx Delete=false &&
+     yq '.metadata.annotations[\"argocd.argoproj.io/sync-options\"]' '$f' | tr ',' '\n' | grep -qx Prune=false"
 done
 
 # --- Part 2: every workload, and the one load balancer ------------------------------------------------
@@ -181,11 +251,13 @@ done
 for set in - "${environments[@]}"; do
   ingresses="$(for id in "${renders[@]}"; do
     [ "${id%%/*}" = "$set" ] || continue
-    yq ea -o=json -I0 'select(.kind == "Ingress") | {"svc": "'"${id#*/}"'", "a": .metadata.annotations, "paths": [.spec.rules[].http.paths[] | .path], "ports": [.spec.rules[].http.paths[].backend.service.port.name]}' "$tmp/${set}_${id#*/}.yaml"
+    yq ea -o=json -I0 'select(.kind == "Ingress") | {"svc": "'"${id#*/}"'", "class": .spec.ingressClassName, "a": .metadata.annotations, "paths": [.spec.rules[].http.paths[] | .path], "ports": [.spec.rules[].http.paths[].backend.service.port.name]}' "$tmp/${set}_${id#*/}.yaml"
   done | jq -s -c 'map(select(has("svc")))')" # yq prints an empty object for a file with no Ingress
   label="${set/#-/deploy\/apps}"
   [ "$set" != - ] && [ "$ingresses" = "[]" ] && continue
   assert "$label: only game and web have an Ingress" test "$(jq -c '[.[].svc] | sort' <<<"$ingresses")" = '["game","web"]'
+  # One entry point per environment: the ALB in AWS, Traefik on kind, never half and half.
+  assert "$label: every Ingress has the same class" test "$(jq '[.[].class] | unique | length' <<<"$ingresses")" = 1
   assert "$label: every Ingress joins IngressGroup rarebit" test "$(jq '[.[].a["alb.ingress.kubernetes.io/group.name"] == "rarebit"] | all' <<<"$ingresses")" = true
   assert "$label: every Ingress has the same group settings" \
     test "$(jq '[.[].a | del(.["alb.ingress.kubernetes.io/group.order"], .["alb.ingress.kubernetes.io/target-group-attributes"])] | unique | length' <<<"$ingresses")" = 1
@@ -294,7 +366,8 @@ refuse "a deployment without a grace period" redis --set terminationGracePeriodS
 refuse "no resources" redis --set resources=null
 refuse "no memory limit" redis --set resources.limits=null
 refuse "a CPU limit (it only throttles)" redis --set resources.limits.cpu=1
-refuse "an ingress class other than alb" redis --set ingress.className=nginx
+refuse "an ingress class other than alb or traefik" redis --set ingress.className=nginx
+refuse "a local registry other than kind's" game --set image.registry=localhost:5000
 refuse "another IngressGroup" game --set 'ingress.annotations.alb\.ingress\.kubernetes\.io/group\.name=other'
 refuse "an annotation the chart doesn't allow" game --set 'ingress.annotations.alb\.ingress\.kubernetes\.io/actions\.redirect=x'
 refuse "a volume from the node (hostPath)" redis --set 'volumes[0].name=host' --set 'volumes[0].hostPath.path=/'

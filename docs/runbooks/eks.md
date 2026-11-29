@@ -92,7 +92,7 @@ When it's down, there's no game at the link. A Redis restart ends the games in p
 4. **The app namespace, before anything runs in it** (its labels only apply to pods created after them):
 
    ```bash
-   kubectl apply -f deploy/platform/namespace.yaml
+   kubectl apply -f deploy/platform/namespace/namespace.yaml
    ```
 
 5. **The AWS Load Balancer Controller** (its role comes through Pod Identity):
@@ -228,5 +228,5 @@ The order matters. The LB controller created the ALB, its target groups and secu
 
 - `platform/env.sh` runs these steps in this order, with the waits and the leak check (ADR 0049).
 - `plat env up` and `plat env down` will call it, and the nightly teardown will run `down --yes`.
-- Argo CD replaces steps 4 to 10 (ADR 0048).
+- Argo CD replaces steps 4 to 10 (ADR 0048): it deploys kind from git already (ADR 0051), and prod follows in #78.
 - Until the nightly teardown exists, run `down` at the end of every session, and set no `KEEP_ALIVE_UNTIL`: nothing tears this down for you.
