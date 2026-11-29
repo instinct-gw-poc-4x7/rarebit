@@ -13,17 +13,17 @@
 2. a kind cluster, `rarebit`: one control plane and two workers, Kubernetes 1.37 (`deploy/kind/cluster.yaml`);
 3. the validator, game and web images, built from your checkout and pushed to that registry as `local-<sha7>` (with `-dirty` when the working tree has changes);
 4. Argo CD, the only thing installed by hand (`deploy/argocd/values.yaml`);
-5. the `rarebit` namespace and the Redis password;
+5. the `rarebit` and `monitoring` namespaces, the Redis password and Grafana's admin password;
 6. this cluster's settings for Argo CD: the Secret `in-cluster` in `argocd`, with the branch to deploy and the images just built;
 7. the root Application, at your branch.
 
 From then on, Argo CD syncs from GitHub:
 
 - `deploy/argocd/apps/`;
-- the add-ons in `deploy/envs/kind/platform/`: Traefik, CloudNativePG, the namespace and Postgres;
+- the add-ons in `deploy/envs/kind/platform/`: Traefik, CloudNativePG, the namespace and Postgres, kube-prometheus-stack (Prometheus and Grafana) and its dashboards, and Kyverno and its policies;
 - every service in `deploy/apps/`.
 
-`up` waits until every Application is Synced and Healthy. Then the game is at <http://127.0.0.1:8090>.
+`up` waits until every Application is Synced and Healthy. Then the game is at <http://127.0.0.1:8090>. From nothing it took 8 min 7 s on 2026-11-29, with the image builds cached: about 3 min to the root Application, then 5 min of Argo CD syncing.
 
 It changes Docker on this machine only, never AWS, and costs nothing. `make kind-down` deletes the cluster and the registry.
 
@@ -35,6 +35,8 @@ Day to day:
 | Deploy a change to app code | `make kind-up` again. It rebuilds the images and writes their new digests on the cluster Secret, and Argo CD rolls out what changed. |
 | Play | <http://127.0.0.1:8090>, or `make kind-smoke`: bots play a full game through Traefik. |
 | See Argo CD | `kubectl --context kind-rarebit -n argocd port-forward svc/argocd-server 8091:80`, then <http://127.0.0.1:8091> as `admin`, with the password `up` prints the command for. |
+| See the metrics | `kubectl --context kind-rarebit -n monitoring port-forward svc/kube-prometheus-stack-grafana 8092:80`, then <http://127.0.0.1:8092> as `admin` (the password command is in `up`'s last lines). The "Game overview" dashboard is under **Dashboards** (ADR 0055). |
+| See what breaks a policy | `kubectl --context kind-rarebit -n rarebit get policyreport`, then `-o yaml` on one for each pod's result per policy. Audit only: nothing is refused (ADR 0054). |
 | Deploy another branch | `KIND_REVISION=<branch> make kind-up`. It must exist on GitHub. |
 
 ## Impact on players
@@ -83,18 +85,21 @@ What the usual messages mean:
 | `origin has no branch <name>` from `up` | Argo CD reads git from GitHub, and the branch isn't there | push it, or set `KIND_REVISION` |
 | `note: origin/<branch> is at …` from `up` | Commits not pushed yet: Argo CD deploys GitHub's version, with images from your checkout | push, and Argo CD catches up within 90 s |
 | `postgres`: `the server could not find the requested resource` in its first minute | Its kind comes from CloudNativePG's CRD, not installed yet | none: it retries, and syncs once `cloudnative-pg` is in |
-| `validator-migrate` Progressing for a few minutes | The Job retries until Postgres answers (up to 6 times in 15 min, ADR 0014) | none, unless it ends Degraded: then its pod's logs |
+| `validator-migrate` Progressing for a few minutes | Its pod waits for Postgres, logging `the database doesn't accept connections yet; trying again` (up to 10 min, `VALIDATOR_MIGRATE_DB_WAIT`) | none, unless it ends Degraded: then its pod's logs |
 | A pod in `ImagePullBackOff` for `localhost:5001/…` | The registry isn't on kind's network, or the image wasn't pushed | `make kind-up` again: it reconnects the registry and pushes the images |
 | `ApplicationSet` condition `ErrorOccurred` with `map has no entry for key` | An add-on file, or the cluster Secret, misses a field the template reads (`missingkey=error`) | the field in the file or in `kind.sh` |
 | `is not permitted in project` | A resource kind, source or namespace outside its AppProject (`deploy/argocd/apps/projects.yaml`) | add it to the project, in review, if it belongs there |
 | An Application `OutOfSync` with its last sync `Failed`, and no new attempt | It used up its 10 retries (about 20 min), and Argo CD doesn't retry the same commit on its own | fix the cause, then start a sync (Fix, below) |
-| `validator-migrate` Degraded, its Job `Failed` | The Job used its 6 tries or its 15 min before Postgres answered; its name is a hash of its template, so nothing makes a new one | delete the Job (Fix, below): self-heal makes a new one |
+| `validator-migrate` Degraded, its Job `Failed` | Postgres didn't answer within the 10-minute wait, or a real failure used the Job's 6 tries (the cause is in `kubectl --context kind-rarebit -n rarebit logs job/<name>`). Its name is a hash of its template, so nothing makes a new one | fix the cause, then delete the Job (Fix, below): self-heal makes a new one |
 | Every Application with `ComparisonError` … `unable to resolve` the branch | The branch was deleted on GitHub, as it is when its pull request merges | `KIND_REVISION=main make kind-up`, or your next branch |
+| A PolicyReport still shows a failure after the policy was fixed | A result from a rule that no longer applies stays until Kyverno's next background scan (hourly) | delete that report: `kubectl --context kind-rarebit -n rarebit delete policyreport <name>`; Kyverno rebuilds it from the policies as they are |
+| No `rarebit` targets in Prometheus right after a sync | The operator writes the new scrape jobs, and Prometheus loads them on its config reloader's next round, within a few minutes | wait for the next reload; `up{namespace="rarebit"}` shows each pod at 1 |
 | `Unable to create … port is already allocated` from kind | Something else listens on 127.0.0.1:8090 or 5001 | stop it, then `make kind-up` |
+| Pods `Pending`, or `OOMKilled` in `monitoring` or `kyverno` | Docker's VM ran out of memory: with the add-ons, kind's three nodes used about 6.4 GiB together (`docker stats`, 2026-11-29), of which the pods about 2.5 (monitoring about 1, Argo CD 0.7, Kyverno 0.3, the services and Postgres 0.3) and the rest each node's own Kubernetes and caches | check Docker's memory: `docker info --format '{{.MemTotal}}'`, and WSL's limit in `%UserProfile%\.wslconfig`; or `make kind-down` when kind isn't in use |
 
-Removing or renaming an add-on file deletes its Application but leaves what it deployed (`preserveResourcesOnDeletion`), and Argo CD never deletes the namespace or the Postgres cluster (`Delete=false`). To get rid of them, `make kind-down`.
+Removing or renaming an add-on file deletes its Application but leaves what it deployed (`preserveResourcesOnDeletion`), and Argo CD never deletes the namespace or the Postgres cluster (`Delete=false`), nor Kyverno's CRDs (`Prune=false`). To get rid of them, `make kind-down`.
 
-Whoever can push to the branch the cluster deploys controls the cluster: the `platform` project may install CRDs, webhooks and RBAC, on nodes that are privileged containers (ADR 0052). Deploy only branches you trust.
+Whoever can push to the branch the cluster deploys controls the cluster: the `platform` project may install CRDs, webhooks and RBAC, on nodes that are privileged containers (ADR 0052). Deploy only branches you trust. Traefik's own ClusterRole can still read Secrets in every namespace (#84).
 
 ## Fix
 

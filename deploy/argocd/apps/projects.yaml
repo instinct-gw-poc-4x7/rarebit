@@ -33,14 +33,21 @@ metadata:
 spec:
   description: The operators under the services, in their own namespaces
   sourceRepos:
-    - https://github.com/levtovhaim/rarebit.git # their values (the "$values" source)
+    - https://github.com/levtovhaim/rarebit.git # their values (the "$values" source) and the dashboards
     - https://traefik.github.io/charts
     - https://cloudnative-pg.github.io/charts
+    - https://prometheus-community.github.io/helm-charts
+    - https://kyverno.github.io/kyverno
+  # Their own namespaces only: deploy/test/render.sh checks that no add-on renders into any other.
   destinations:
     - server: https://kubernetes.default.svc
       namespace: traefik
     - server: https://kubernetes.default.svc
       namespace: cnpg-system
+    - server: https://kubernetes.default.svc
+      namespace: monitoring
+    - server: https://kubernetes.default.svc
+      namespace: kyverno
   clusterResourceWhitelist:
     - group: apiextensions.k8s.io
       kind: CustomResourceDefinition
@@ -79,6 +86,29 @@ spec:
     - group: postgresql.cnpg.io
       kind: Cluster
 ---
+# The golden path's rules (platform/policies): Kyverno ValidatingPolicies, nothing else. The destination is
+# Kyverno's namespace only because an Application needs one; a ValidatingPolicy belongs to no namespace.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: policies
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: Kyverno ValidatingPolicies only (platform/policies)
+  sourceRepos:
+    - https://github.com/levtovhaim/rarebit.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: kyverno
+  clusterResourceWhitelist:
+    - group: policies.kyverno.io
+      kind: ValidatingPolicy
+  namespaceResourceBlacklist:
+    - group: "*"
+      kind: "*"
+---
 apiVersion: argoproj.io/v1alpha1
 kind: AppProject
 metadata:
@@ -108,3 +138,5 @@ spec:
       kind: Ingress
     - group: policy
       kind: PodDisruptionBudget
+    - group: monitoring.coreos.com
+      kind: ServiceMonitor # where Prometheus runs (serviceMonitor in the chart, ADR 0053)
