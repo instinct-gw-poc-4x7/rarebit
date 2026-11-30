@@ -209,18 +209,22 @@ deploy apps/validator/cmd/validator/main.go the render test reads migrate's time
 deploy docs/runbooks/kind.md the render test checks the kinds its removal step deletes
 EOF
 
-# Every workflow ci.yml runs, directly or through another one, is wiring: a change to it runs every
-# check. Found from the jobs' own `uses:` (not comments), so a new reusable workflow can't be left out.
+# Every workflow ci.yml runs, directly or through another one, and every local action a step of one
+# uses, is wiring: a change to it runs every check. Found from the jobs' and steps' own `uses:` (not
+# comments), so a new reusable workflow or composite action can't be left out.
 wiring=(.github/workflows/ci.yml)
 todo=("$ci")
 while [ "${#todo[@]}" -gt 0 ]; do
   f="${todo[0]}"
   todo=("${todo[@]:1}")
+  # shellcheck disable=SC2016 # yq's own ${a}, not a shell expansion
   while IFS= read -r w; do
     [[ " ${wiring[*]} " == *" $w "* ]] && continue
     wiring+=("$w")
     todo+=("$root/$w")
-  done < <(yq '.jobs[] | select(has("uses")) | .uses | select(test("^\./\.github/workflows/")) | sub("^\./"; "")' "$f")
+  done < <(yq '[(.jobs // {})[] | select(has("uses")) | .uses] + [(.jobs // {})[] | .steps[]? | .uses] + [.runs.steps[]? | .uses]
+    | .[] | select(. != null) | select(test("^\./\.github/(workflows|actions)/")) | sub("^\./"; "")
+    | sub("^(?P<a>\.github/actions/[^/]+)/?$"; "${a}/action.yml")' "$f")
 done
 under_all() {
   yq -o=json -I0 '.all' "$real" |
@@ -228,6 +232,8 @@ under_all() {
 }
 assert "ci.yml's wiring was found (_make.yml and _runners.yml among it)" \
   test "$(printf '%s\n' "${wiring[@]}" | grep -cE '/_(make|runners)\.yml$')" = 2
+assert "the local actions were found (mise-tools and aws-role among them)" \
+  test "$(printf '%s\n' "${wiring[@]}" | grep -cE '^\.github/actions/(mise-tools|aws-role)/action\.yml$')" = 2
 for p in "${wiring[@]}" ci/checks.yaml ci/changed-checks.sh ci/ci-ok.sh ci/runner-policy.yaml .mise.toml Makefile; do
   assert "a change to $p runs every check" under_all "$p"
 done
@@ -256,8 +262,20 @@ cachers="$(grep -lE 'uses:[[:space:]]*(actions/cache|jdx/mise-action|actions/set
   grep -v '/spike-runner\.yml$' || true)"
 assert "no workflow but the runner measurements restores a cache" test -z "$cachers"
 [ -z "$cachers" ] || echo "  restores a cache: $cachers" >&2
-assert "_make.yml never gets an OIDC token" \
-  test "$(yq '[.permissions, .jobs[].permissions] | map((. // {}) | has("id-token")) | any' "$root/.github/workflows/_make.yml")" = false
+# An OIDC token is what an AWS role trusts: only the image push and the plan may get one, and in ci.yml
+# only the jobs that call them (ADR 0061). Until IAM pins the main role to the build workflow (#62),
+# this is what keeps any other workflow on main from taking it. A job gets one from `id-token: write`
+# or `write-all`, at the workflow's level or its own, in a .yml or a .yaml file (GitHub runs both).
+# shellcheck disable=SC2016 # yq's own $p, $top and $j, not shell expansions
+oidc_jobs='(.permissions // {}) as $p | (($p == "write-all") or ([$p] | map(select(tag == "!!map") | has("id-token")) | any)) as $top
+  | (.jobs // {}) | to_entries[] | (.value.permissions // {}) as $j
+  | select($top or ($j == "write-all") or ([$j] | map(select(tag == "!!map") | has("id-token")) | any)) | .key'
+want_oidc='ci.yml:images ci.yml:plan _build-service.yml:push _tf-plan.yml:plan'
+have_oidc="$(find "$root/.github/workflows" -maxdepth 1 \( -name '*.yml' -o -name '*.yaml' \) | sort | while IFS= read -r f; do
+  yq "$oidc_jobs" "$f" | sed "s|^|$(basename "$f"):|"
+done | sort | tr '\n' ' ' | sed 's/ $//')"
+assert "only the image push and the plan get an OIDC token (${have_oidc:-none})" \
+  test "$have_oidc" = "$(tr ' ' '\n' <<<"$want_oidc" | sort | tr '\n' ' ' | sed 's/ $//')"
 
 echo "changed-checks tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
