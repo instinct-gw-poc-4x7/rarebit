@@ -9,6 +9,10 @@ metadata:
 spec:
   goTemplate: true
   goTemplateOptions: ["missingkey=error"]
+  # An Application this set stops generating (a cluster that lost its label, a branch without the service's
+  # folder, this set renamed or removed) is deleted, but the workloads it deployed stay (ADR 0058).
+  syncPolicy:
+    preserveResourcesOnDeletion: true
   generators:
     - matrix:
         generators:
@@ -19,10 +23,13 @@ spec:
                 matchExpressions:
                   - key: rarebit/env
                     operator: Exists
-          # 2. What runs there: every service folder in deploy/apps, at that branch.
+          # 2. What runs there: every service folder in deploy/apps, at that branch. Every read of the branch,
+          #    and of the environment, fails when the cluster has none: a label or annotation read with index
+          #    is empty, not an error under missingkey=error, and an empty revision would deploy the
+          #    repository's default branch.
           - git:
               repoURL: https://github.com/levtovhaim/rarebit.git
-              revision: '{{ index .metadata.annotations "rarebit/revision" }}'
+              revision: '{{ or (index .metadata.annotations "rarebit/revision") (fail "the cluster Secret has no rarebit/revision annotation") }}'
               directories:
                 - path: deploy/apps/*
               requeueAfterSeconds: 60
@@ -37,14 +44,14 @@ spec:
       sources:
         # The chart, rendered with this service's values
         - repoURL: https://github.com/levtovhaim/rarebit.git
-          targetRevision: '{{ index .metadata.annotations "rarebit/revision" }}'
+          targetRevision: '{{ or (index .metadata.annotations "rarebit/revision") (fail "the cluster Secret has no rarebit/revision annotation") }}'
           path: deploy/charts/service
           helm:
             releaseName: '{{ .path.basename }}'
             valueFiles:
               - '$values/deploy/apps/{{ .path.basename }}/values.yaml'
-              - '$values/deploy/envs/{{ index .metadata.labels "rarebit/env" }}/{{ .path.basename }}/values.yaml'
-              - '$values/deploy/envs/{{ index .metadata.labels "rarebit/env" }}/{{ .path.basename }}/image-tags.yaml'
+              - '$values/deploy/envs/{{ or (index .metadata.labels "rarebit/env") (fail "the cluster Secret has no rarebit/env label value") }}/{{ .path.basename }}/values.yaml'
+              - '$values/deploy/envs/{{ or (index .metadata.labels "rarebit/env") (fail "the cluster Secret has no rarebit/env label value") }}/{{ .path.basename }}/image-tags.yaml'
             # An environment has layers only for some services (redis has none on kind).
             ignoreMissingValueFiles: true
             # Last and strongest: what git can't hold, from the cluster's own settings. Only for a
@@ -58,16 +65,17 @@ spec:
               {{- end }}
         # The same repo again, as the "$values" the value files above are read from
         - repoURL: https://github.com/levtovhaim/rarebit.git
-          targetRevision: '{{ index .metadata.annotations "rarebit/revision" }}'
+          targetRevision: '{{ or (index .metadata.annotations "rarebit/revision") (fail "the cluster Secret has no rarebit/revision annotation") }}'
           ref: values
       syncPolicy:
         automated:
-          prune: true    # a service removed from git is removed from the cluster
+          prune: true    # what leaves a service's render leaves the cluster (a whole service: the runbook)
           selfHeal: true # a change made by hand is put back
         # The services start in any order and converge: the migrate Job waits for Postgres itself, the
         # validator isn't ready before the first migrate, and a sync before the namespace exists retries.
         retry:
           limit: 10
+          refresh: true # each try takes the latest commit, so a fix pushed meanwhile goes out on the next (ADR 0060)
           backoff:
             duration: 10s
             factor: 2
