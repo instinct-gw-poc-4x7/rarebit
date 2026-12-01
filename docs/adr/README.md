@@ -83,3 +83,6 @@ One decision per record. An accepted ADR is never edited; a reversal is a new AD
 | [0084](0084-promotion-pull-requests-from-a-github-app.md) | After each main build, a GitHub App opens a pull request that pins the new images by digest, and it merges itself when ci-ok passes | accepted |
 | [0085](0085-kind-pulls-pr-images-through-an-ecr-mirror.md) | On kind, previews pull CI's images from ECR through a local mirror that holds a 12-hour token | accepted |
 | [0086](0086-a-native-admission-fence-for-previews.md) | Previews are fenced by a native ValidatingAdmissionPolicy that checks what Argo CD writes into them | accepted |
+| [0090](0090-agents-hold-no-github-credential.md) | Agents hold no GitHub credential: `plat` checks their commits and publishes them as a GitHub App limited to contents and pull requests | accepted |
+| [0091](0091-agents-run-under-an-allowlist-and-an-os-sandbox.md) | Agents run in their own clones in the Linux home, under a permission allowlist and an OS sandbox | accepted |
+| [0092](0092-agent-load-on-ci-measured-by-replaying-their-commits.md) | What many agents do to CI is measured by replaying their commits as bursts of pull requests, the same commits on every fleet | accepted |
