@@ -1,0 +1,31 @@
+# KEDA's alerts (docs/runbooks/autoscaling.md, ADR 0101). The game scales on its players (deploy/apps/game,
+# a ScaledObject); when KEDA can't read the metric, the ScaledObject's fallback holds the replicas and nothing
+# scales with the players. The chart's own KubeHpaMaxedOut says when it scaled as far as it may. Tested in
+# deploy/test/alerts/autoscaling.test.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: autoscaling
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: rarebit
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  groups:
+    - name: autoscaling
+      rules:
+        # KEDA can't read a ScaledObject's trigger (Prometheus down or slow, a bad query) and its fallback holds
+        # the replicas. The ScaledObject's own Fallback condition, from kube-state-metrics
+        # (deploy/platform/kube-prometheus-stack): KEDA's error counters stop counting once the fallback takes
+        # over, so they go quiet during the very outage they'd report (found on kind). 5 minutes: longer than a
+        # Prometheus restart.
+        - alert: KedaScaledObjectFallback
+          expr: max by (namespace, scaledobject) (kube_keda_scaledobject_condition{condition="Fallback"}) == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "KEDA can't read {{ $labels.scaledobject }}'s metric in {{ $labels.namespace }}: it doesn't scale with its players."
+            description: "The ScaledObject has been in fallback for 5 minutes: its replicas are held where they were until KEDA reads its trigger again."
+            runbook_url: https://github.com/levtovhaim/rarebit/blob/main/docs/runbooks/autoscaling.md#kedascaledobjectfallback
