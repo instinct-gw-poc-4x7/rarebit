@@ -14,8 +14,10 @@ into the mirror, checks every commit (based on main, made by the agent, no prote
 and pushes and opens the pull request as the agent GitHub App, with a token that lives at most an hour,
 is scoped to this repository and to contents + pull requests, and is revoked right after.
 
-Money (CLAUDE.md, LLM use): the repository variable LLM_ENABLED is the kill switch, every agent gets a
-dollar cap (--max-budget-usd) and a turn cap, and a ledger refuses a run that would pass the monthly cap.
+Money (CLAUDE.md, LLM use; ADR 0114): the repository variable LLM_ENABLED is the kill switch, read before
+a run and again every 30 s while it runs (off stops every session), every agent gets a dollar cap
+(--max-budget-usd) and a turn cap, and a ledger refuses a run that would pass the monthly cap. A session
+that ends without reporting its cost is charged its whole cap.
 
 The pure functions are tested without GitHub, Claude or a key; `github`, `gh_out` and the subprocess
 calls are the only calls out.
@@ -43,7 +45,14 @@ TASK_LABEL = "agent-task"
 # Who may write an issue an agent follows. Only they (and maintainers) can edit it later, so a trusted
 # author plus the label (triage access) is the gate; anyone can open an issue on a public repository.
 TRUSTED_AUTHORS = ("OWNER", "MEMBER", "COLLABORATOR")
-DEFAULT_MONTHLY_USD = 30.0  # RAREBIT_AGENTS_MONTHLY_USD overrides it
+DEFAULT_MONTHLY_USD = 10.0  # ADR 0004's LLM budget; RAREBIT_AGENTS_MONTHLY_USD overrides it
+SWITCH_POLL_S = 30  # how often a running run reads LLM_ENABLED again
+WATCH_TICK_S = 0.5  # how often the main thread wakes, so a signal's handler runs at once (watch)
+SWITCH_READ_FAILURES = 3  # reads in a row that fail before the switch counts as off (fail closed)
+GH_TIMEOUT_S = 20  # a gh call that hangs counts as failed, so it can't blind the switch
+PUSH_TIMEOUT_S = 120
+# Past --timeout-min, a session's own `timeout` ends it even if plat is gone (plat's own stop comes first).
+SESSION_BACKSTOP_S = 120
 # The oldest Claude Code these settings were checked on: it refused to start without the sandbox.
 MIN_CLAUDE = (2, 1, 330)
 # What the agent App may hold, and what its tokens ask for (ADR 0090). Metadata read comes with every App.
@@ -208,20 +217,61 @@ def llm_enabled(value: str | None) -> bool:
     return (value or "").strip().lower() == "true"
 
 
+@dataclass
+class Switch:
+    """LLM_ENABLED, read again while a run goes on. Any value other than true stops the run at once. A read
+    that fails (no network, gh logged out, the variable deleted) counts too, after SWITCH_READ_FAILURES in a
+    row, so one network blip doesn't end a run but an unreadable switch never keeps it going."""
+
+    failures: int = 0
+
+    def says_stop(self, value: str | None) -> bool:
+        if value is None:
+            self.failures += 1
+            return self.failures >= SWITCH_READ_FAILURES
+        self.failures = 0
+        return not llm_enabled(value)
+
+
+def ledger_cost(result: str, reported: float, budget: float) -> float:
+    """What the ledger charges one session: the cost Claude Code reported, or, when the session ended without
+    a result (stopped, timed out, crashed), its whole cap, since what it spent is then unknown."""
+    reported = max(0.0, reported)
+    if result in ("", "missing"):
+        return round(max(reported, budget), 4)
+    return round(reported, 4)
+
+
 def ledger_file(env: dict[str, str]) -> Path:
     state = Path(env.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
     return state / "rarebit" / "agents-ledger.jsonl"
 
 
 def month_spend(lines: list[str], month: str) -> float:
-    """Dollars (list price, as Claude Code reports them) spent by agents in a month (YYYY-MM)."""
-    total = 0.0
+    """Dollars (list price, as Claude Code reports them) spent by agents in a month (YYYY-MM). A session's
+    reservation (its cap, written before it starts) counts until its final line replaces it, so a session
+    whose plat died before writing that line is charged its cap."""
+    total, finals, reserved = 0.0, set(), {}
     for line in lines:
-        if line.strip():
-            entry = json.loads(line)
-            if str(entry.get("at", "")).startswith(month):
-                total += max(0.0, float(entry.get("cost_usd") or 0))
+        if not line.strip():
+            continue
+        entry = json.loads(line)
+        if not str(entry.get("at", "")).startswith(month):
+            continue
+        key = (entry.get("run"), entry.get("issue"))
+        if "reserved_usd" in entry:
+            reserved[key] = max(0.0, float(entry.get("reserved_usd") or 0))
+        else:
+            total += max(0.0, float(entry.get("cost_usd") or 0))
+            finals.add(key)
+    total += sum(usd for key, usd in reserved.items() if key not in finals)
     return round(total, 4)
+
+
+def ledger_append(path: Path, entry: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
 
 
 def check_budget(count: int, per_agent: float, spent: float, cap: float) -> float:
@@ -455,6 +505,12 @@ def agent_command(prompt: str, settings: Path, model: str, budget: float, max_tu
     ]
 
 
+def backstop(cmd: list[str], timeout_s: int) -> list[str]:
+    """The session under coreutils' `timeout`, set past plat's own timeout: plat stops it first, and if plat is
+    gone (killed, crashed) the session still ends. SIGTERM, then SIGKILL 30 s later."""
+    return ["timeout", "--signal=TERM", "--kill-after=30s", f"{timeout_s + SESSION_BACKSTOP_S}s", *cmd]
+
+
 def agent_env(base: dict[str, str], tool_dirs: list[str], cache: Path, name: str, email: str) -> dict[str, str]:
     """A clean environment: no GitHub token, no AWS or cluster settings, no user git or npm config, the
     tools pinned in .mise.toml (without mise's [env], as in CI), this agent's own caches, and the App's
@@ -509,6 +565,7 @@ def push(mirror: Path, repo: str, refspecs: list[str], token: Token) -> None:
     subprocess.run(
         ["git", *credential_args(), "push", "--quiet", f"https://github.com/{repo}.git", *refspecs],
         cwd=mirror, env=git_env({"AGENT_GIT_TOKEN": token.token}), check=True, capture_output=True, text=True,
+        timeout=PUSH_TIMEOUT_S,
     )
 
 
@@ -643,7 +700,8 @@ class AgentRecord:
     exit_code: int | None = None
     timed_out: bool = False
     result: str = ""  # Claude Code's result subtype: success, error_max_turns, error_max_budget_usd, ...
-    cost_usd: float = 0.0
+    cost_usd: float = 0.0  # as Claude Code reported it, at list price
+    charged_usd: float = 0.0  # what the ledger counts: cost_usd, or the whole cap without a result
     turns: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -673,13 +731,18 @@ def parse_result(stream: str) -> dict:
 
 
 def apply_result(rec: AgentRecord, result: dict) -> None:
-    usage = result.get("usage") or {}
-    rec.result = str(result.get("subtype") or ("missing" if not result else ""))
-    rec.cost_usd = max(0.0, float(result.get("total_cost_usd") or 0))
-    rec.turns = int(result.get("num_turns") or 0)
-    rec.input_tokens = int(usage.get("input_tokens") or 0)
-    rec.output_tokens = int(usage.get("output_tokens") or 0)
-    rec.cache_read_tokens = int(usage.get("cache_read_input_tokens") or 0)
+    """The result's figures into the record. A result whose figures can't be read counts as missing, so
+    the ledger charges the session's whole cap (ledger_cost)."""
+    try:
+        usage = result.get("usage") or {}
+        rec.result = str(result.get("subtype") or ("missing" if not result else ""))
+        rec.cost_usd = max(0.0, float(result.get("total_cost_usd") or 0))
+        rec.turns = int(result.get("num_turns") or 0)
+        rec.input_tokens = int(usage.get("input_tokens") or 0)
+        rec.output_tokens = int(usage.get("output_tokens") or 0)
+        rec.cache_read_tokens = int(usage.get("cache_read_input_tokens") or 0)
+    except (AttributeError, TypeError, ValueError):
+        rec.result, rec.cost_usd = "missing", 0.0
 
 
 def _ts(value: str) -> datetime:
@@ -720,8 +783,15 @@ def leaks_local_paths(text: str, home: Path) -> bool:
 
 
 def publish(layout: Layout, rec: AgentRecord, repo: str, mint, identity: tuple[str, str], started: int,
-            dirs: list[str], home: Path) -> None:
-    """Fetch, check, push and open the pull request, as the agent App; the token is revoked at the end."""
+            dirs: list[str], home: Path, stopped=lambda: False) -> None:
+    """Fetch, check, push and open the pull request, as the agent App; the token is revoked at the end.
+    A run that stops meanwhile publishes nothing more: `stopped` is asked again before the token and before
+    the pull request."""
+
+    def check_stop() -> None:
+        if stopped():
+            raise AgentError("the run was stopped")
+
     sha = fetch_agent_branch(layout, rec.issue)
     on_main, merges, commits, changes = inspect_commits(layout, sha)
     problems = commit_problems(on_main, merges, commits, changes, identity[0], identity[1], started)
@@ -735,14 +805,16 @@ def publish(layout: Layout, rec: AgentRecord, repo: str, mint, identity: tuple[s
     title, text = pr_text(subject, body, rec, layout.run_id)
     if leaks_local_paths(title + text, home):
         raise AgentError("the commit message names a local path")
+    check_stop()
     token: Token = mint()
     try:
         push(layout.mirror, repo, [f"{sha}:refs/heads/{rec.branch}"], token)
         rec.pushed_at = now_iso()
+        check_stop()
         out = subprocess.run(
             ["gh", "pr", "create", "--repo", repo, "--base", "main", "--head", rec.branch, "--title", title, "--body", text],
             env={**os.environ, "GH_TOKEN": token.token, "GH_PROMPT_DISABLED": "1"},
-            check=True, capture_output=True, text=True,
+            check=True, capture_output=True, text=True, timeout=GH_TIMEOUT_S,
         ).stdout.strip()
     finally:
         revoke(token)
@@ -752,12 +824,15 @@ def publish(layout: Layout, rec: AgentRecord, repo: str, mint, identity: tuple[s
 
 
 def run_agent(cmd: list[str], cwd: Path, env: dict[str, str], log: Path, timeout_s: int,
-              procs: dict[int, subprocess.Popen]) -> tuple[int, bool]:
+              procs: dict[int, subprocess.Popen], stop=None) -> tuple[int, bool]:
     """One headless session, its stream-json in `log`. Its whole process group is killed when it ends,
-    so nothing it started outlives it."""
+    so nothing it started outlives it. `stop` (an Event) set by then kills it at once: the run is stopping,
+    and the stopper set it before killing what was in `procs`, so a session registered too late kills itself."""
     with log.open("w", encoding="utf-8") as out:
         proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
         procs[proc.pid] = proc
+        if stop is not None and stop.is_set():
+            _killpg(proc.pid, signal.SIGKILL)
         timed_out = False
         try:
             proc.wait(timeout=timeout_s)
@@ -780,6 +855,81 @@ def _killpg(pgid: int, sig: int) -> None:
         os.killpg(pgid, sig)
     except (ProcessLookupError, PermissionError):
         pass
+
+
+class Stopper:
+    """A run's one way to stop, whatever asks: the switch, a signal, an error. Idempotent, and safe from a
+    signal handler: the first reason is kept, and every call kills every session's process group again.
+    The event is set before the kill, and run_agent registers a session before it checks the event, so a
+    session can't miss both."""
+
+    def __init__(self) -> None:
+        import threading
+
+        self.event = threading.Event()
+        self.procs: dict[int, subprocess.Popen] = {}
+        self.reason = ""
+
+    @property
+    def stopped(self) -> bool:
+        return self.event.is_set()
+
+    def stop(self, reason: str) -> None:
+        if not self.reason:
+            self.reason = reason
+        self.event.set()
+        for pid in list(self.procs):
+            _killpg(pid, signal.SIGKILL)
+
+
+def watch(futures: list, read_switch, stopper: Stopper, poll_s: float = SWITCH_POLL_S,
+          tick_s: float = WATCH_TICK_S) -> str:
+    """Waits until every session of the run has ended, reading the kill switch every poll_s meanwhile; a
+    switch that's off stops the run, which ends the sessions. Returns why the run stopped ("" if it didn't).
+    An agent's unexpected error stops the run too, then is raised.
+
+    It wakes every tick_s: Linux hands a signal to any thread, and Python runs the handler only when the
+    main thread next runs, so a signal that lands on a worker would otherwise wait out the whole poll."""
+    from concurrent.futures import FIRST_EXCEPTION, wait
+
+    switch, pending = Switch(), set(futures)
+    next_read = time.monotonic() + poll_s
+    while pending:
+        done, pending = wait(pending, timeout=tick_s, return_when=FIRST_EXCEPTION)
+        for future in done:
+            if future.exception() is not None:
+                stopper.stop(f"an agent's error: {future.exception()}")
+                raise future.exception()
+        if pending and not stopper.stopped and time.monotonic() >= next_read:
+            next_read = time.monotonic() + poll_s
+            if switch.says_stop(read_switch()):
+                stopper.stop("LLM_ENABLED is not true any more")
+    return stopper.reason
+
+
+# The sessions run in their own process groups (run_agent), so no signal to plat reaches them: plat kills
+# them. uv forwards SIGTERM and SIGHUP to plat, so `pkill` or a closed terminal can deliver a signal twice,
+# a millisecond apart: the handler stops the run itself and raises nothing, so a second signal is harmless.
+STOP_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT")
+
+
+def _signals_stop(stopper: Stopper) -> list[tuple[int, object]]:
+    """Each stop signal stops the run (Stopper.stop) until _restore_signals; off the main thread (tests)
+    nothing changes."""
+    import threading
+
+    if threading.current_thread() is not threading.main_thread():
+        return []
+
+    def on_signal(signum, frame):
+        stopper.stop(f"signal {signal.Signals(signum).name}")
+
+    return [(sig, signal.signal(sig, on_signal)) for sig in (getattr(signal, n, None) for n in STOP_SIGNALS) if sig]
+
+
+def _restore_signals(handlers: list[tuple[int, object]]) -> None:
+    for sig, previous in handlers:
+        signal.signal(sig, previous if previous is not None else signal.SIG_DFL)
 
 
 def write_manifest(run_dir: Path, run: dict, records: list[AgentRecord]) -> None:
@@ -813,14 +963,15 @@ class RunOptions:
 
 
 def gh_out(args: list[str]) -> str:
-    """A `gh` call with the caller's own login (reads only: issues, variables)."""
-    return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
+    """A `gh` call with the caller's own login (reads only: issues, variables), bounded in time."""
+    return subprocess.run(["gh", *args], check=True, capture_output=True, text=True, timeout=GH_TIMEOUT_S).stdout
 
 
 def gh_variable(name: str, repo: str) -> str | None:
+    """The variable's value, or None when it can't be read (an error, no gh, or no answer in time)."""
     try:
         return gh_out(["variable", "get", name, "--repo", repo]).strip()
-    except (subprocess.CalledProcessError, FileNotFoundError):
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
         return None
 
 
@@ -834,13 +985,19 @@ def open_tasks(repo: str) -> list[Issue]:
 
 
 def run_agents(opts: RunOptions, echo, confirm) -> tuple[Path | None, list[AgentRecord]]:
-    """Checks, then N agents at once; each publishes its pull request as soon as it finishes."""
+    """Checks, then N agents at once; each publishes its pull request as soon as it finishes. A dry run shows
+    the issues and the worst case even while the kill switch is off; a real run is refused then."""
     from concurrent.futures import ThreadPoolExecutor
     from threading import Lock
 
     env = dict(os.environ)
     home = Path.home()
-    if not llm_enabled(gh_variable("LLM_ENABLED", opts.repo)):
+    switch = gh_variable("LLM_ENABLED", opts.repo)
+    enabled = llm_enabled(switch)
+    if not enabled and not opts.dry_run:
+        if switch is None:  # an unreadable switch counts as off
+            raise AgentError("can't read the repository variable LLM_ENABLED (gh logged out, older than 2.49, or no "
+                             "network): it counts as off (the kill switch)")
         raise AgentError("the repository variable LLM_ENABLED is not true: LLM use is switched off (the kill switch)")
     check_claude_version(subprocess.run(["claude", "--version"], capture_output=True, text=True, check=True).stdout)
     remote = subprocess.run(["git", "ls-remote", "--heads", f"https://github.com/{opts.repo}.git", "agent/issue-*"],
@@ -856,7 +1013,11 @@ def run_agents(opts: RunOptions, echo, confirm) -> tuple[Path | None, list[Agent
     echo(f"{len(chosen)} agents ({opts.model}), each capped at ${opts.budget_usd:.2f} and {opts.max_turns} turns: "
          f"up to ${worst:.2f} at list price. Agents this month: ${spent:.2f} of ${cap:.2f}.")
     if opts.dry_run:
+        if not enabled:
+            echo("LLM_ENABLED is not true: a real run is refused until a person sets it (the kill switch).")
         return None, []
+    echo(f"To stop the run at any time: Ctrl-C here, or `gh variable set LLM_ENABLED --body false --repo {opts.repo}` "
+         f"(read every {SWITCH_POLL_S} s). Either kills every session.")
     confirm("Start them?")
 
     app_id, key = app_config(env)
@@ -882,49 +1043,80 @@ def run_agents(opts: RunOptions, echo, confirm) -> tuple[Path | None, list[Agent
            "budget_usd": opts.budget_usd, "max_turns": opts.max_turns, "started_at": now_iso(),
            "runner_fleet": gh_variable("RUNNER_FLEET", opts.repo) or "policy"}
     write_manifest(layout.run_dir, run, records)
-    lock, procs = Lock(), {}
+    lock, stopper = Lock(), Stopper()
     started = int(time.time())
 
-    def one(rec: AgentRecord, issue: Issue) -> None:
-        settings = layout.run_dir / f"settings-{rec.issue}.json"
-        settings.write_text(json.dumps(agent_settings(layout, rec.issue, home), indent=2), encoding="utf-8")
-        cmd = agent_command(render_prompt(template, issue, fence), settings, opts.model, opts.budget_usd, opts.max_turns)
-        log = layout.run_dir / f"issue-{rec.issue}.jsonl"
-        rec.started_at = now_iso()
-        env_a = agent_env(env, dirs, layout.cache(rec.issue), *identity)
-        rec.exit_code, rec.timed_out = run_agent(cmd, Path(rec.clone), env_a, log, opts.timeout_min * 60, procs)
-        rec.finished_at = now_iso()
-        apply_result(rec, parse_result(log.read_text(encoding="utf-8", errors="replace")))
-        with lock:
-            ledger.parent.mkdir(parents=True, exist_ok=True)
-            with ledger.open("a", encoding="utf-8") as f:
-                f.write(json.dumps({"at": rec.finished_at, "run": layout.run_id, "issue": rec.issue, "cost_usd": rec.cost_usd}) + "\n")
+    def say(line: str) -> None:
         try:
-            publish(layout, rec, opts.repo, mint, identity, started, dirs, home)
-        except (AgentError, subprocess.CalledProcessError) as exc:
-            detail = getattr(exc, "stderr", "") or str(exc)
-            rec.error = f"not published: {clean_text(str(detail)).strip()[-400:]}"
+            echo(line)
+        except OSError:  # a closed terminal mustn't stop the bookkeeping
+            pass
+
+    def one(rec: AgentRecord, issue: Issue) -> None:
+        """One agent, end to end. It never raises: what goes wrong is this agent's record, not the run's."""
+        if stopper.stopped:
+            rec.error = "not started: the run was stopped"
+            return
+        reserved = False
+        try:
+            settings = layout.run_dir / f"settings-{rec.issue}.json"
+            settings.write_text(json.dumps(agent_settings(layout, rec.issue, home), indent=2), encoding="utf-8")
+            cmd = backstop(agent_command(render_prompt(template, issue, fence), settings, opts.model, opts.budget_usd,
+                                         opts.max_turns), opts.timeout_min * 60)
+            log = layout.run_dir / f"issue-{rec.issue}.jsonl"
+            env_a = agent_env(env, dirs, layout.cache(rec.issue), *identity)
+            with lock:  # the cap is booked before the session starts; its final line replaces it (month_spend)
+                ledger_append(ledger, {"at": now_iso(), "run": layout.run_id, "issue": rec.issue,
+                                       "reserved_usd": opts.budget_usd})
+            reserved = True
+            rec.started_at = now_iso()
+            rec.exit_code, rec.timed_out = run_agent(cmd, Path(rec.clone), env_a, log, opts.timeout_min * 60,
+                                                     stopper.procs, stopper.event)
+            rec.finished_at = now_iso()
+            apply_result(rec, parse_result(log.read_text(encoding="utf-8", errors="replace")))
+        except Exception as exc:  # noqa: BLE001 (this agent didn't run as planned; the others go on)
+            rec.error = f"not run: {clean_text(str(exc)).strip()[-300:]}"
+        finally:
+            if reserved:  # no result read means the whole cap (ledger_cost)
+                rec.charged_usd = ledger_cost(rec.result, rec.cost_usd, opts.budget_usd)
+                with lock:
+                    ledger_append(ledger, {"at": now_iso(), "run": layout.run_id, "issue": rec.issue,
+                                           "cost_usd": rec.charged_usd, "reported_usd": rec.cost_usd})
+        if not rec.error:
+            if stopper.stopped:
+                rec.error = "not published: the run was stopped"
+            else:
+                try:
+                    publish(layout, rec, opts.repo, mint, identity, started, dirs, home, lambda: stopper.stopped)
+                except Exception as exc:  # noqa: BLE001 (a failed publish is this agent's, not the run's)
+                    detail = getattr(exc, "stderr", "") or str(exc)
+                    rec.error = f"not published: {clean_text(str(detail)).strip()[-400:]}"
         with lock:
             write_manifest(layout.run_dir, run, records)
-            echo(f"  #{rec.issue}: {rec.result or 'no result'}, ${rec.cost_usd:.2f}, {rec.turns} turns, "
-                 f"{'PR ' + rec.pr_url if rec.pr_url else rec.error or 'no PR'}")
+        say(f"  #{rec.issue}: {rec.result or 'no result'}, ${rec.cost_usd:.2f}, {rec.turns} turns, "
+            f"{'PR ' + rec.pr_url if rec.pr_url else rec.error or 'no PR'}")
 
     by_number = {i.number: i for i in chosen}
-    pool = ThreadPoolExecutor(max_workers=len(records))
-    futures = [pool.submit(one, r, by_number[r.issue]) for r in records]
+    handlers = _signals_stop(stopper)  # before the first session, kept until the record is written
     try:
-        for future in futures:
-            future.result()
-    except KeyboardInterrupt:
-        for pid in list(procs):
-            _killpg(pid, signal.SIGKILL)
-        pool.shutdown(wait=True, cancel_futures=True)
-        run["interrupted_at"] = now_iso()
-        write_manifest(layout.run_dir, run, records)
-        raise AgentError(f"interrupted: stopped {len(procs)} running sessions; the record is in {layout.run_dir}") from None
-    pool.shutdown()
-    run["finished_at"] = now_iso()
-    write_manifest(layout.run_dir, run, records)
+        pool = ThreadPoolExecutor(max_workers=len(records))
+        futures = [pool.submit(one, r, by_number[r.issue]) for r in records]
+        try:
+            watch(futures, lambda: gh_variable("LLM_ENABLED", opts.repo), stopper, SWITCH_POLL_S)
+        finally:
+            if not all(f.done() for f in futures):  # leaving before the sessions ended: they end now
+                stopper.stop("plat stopped waiting")
+            pool.shutdown(wait=True)
+            if stopper.stopped:
+                run["stopped_at"], run["stopped_by"] = now_iso(), stopper.reason
+            else:
+                run["finished_at"] = now_iso()
+            write_manifest(layout.run_dir, run, records)
+    finally:
+        _restore_signals(handlers)
+    if stopper.stopped:
+        raise AgentError(f"stopped ({stopper.reason}): every session still running was killed, published nothing "
+                         f"more and was charged its whole cap; the record is in {layout.run_dir}")
     return layout.run_dir, records
 
 
