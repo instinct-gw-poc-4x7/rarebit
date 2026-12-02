@@ -266,6 +266,13 @@ def test_agent_env_has_no_credentials_and_its_own_caches(tmp_path):
     assert env["npm_config_userconfig"] == "/dev/null"
 
 
+def test_agent_env_makes_git_send_proxy_credentials_up_front(tmp_path):
+    # The sandbox's proxy drops a CONNECT that needs a second try after a 407 (seen live, 2026-12-02). This
+    # variable is one pre-commit 4.7 doesn't strip; that a newer one doesn't isn't tested here (runbook row).
+    env = agents.agent_env({"HOME": "/h", "PATH": "/usr/bin"}, [], tmp_path, "n", "e")
+    assert env["GIT_HTTP_PROXY_AUTHMETHOD"] == "basic"
+
+
 def test_sandbox_hides_windows_drives_credentials_and_the_other_agents(layout):
     hidden = set(agents.hidden_paths(layout, 3, Path("/home/u")))
     assert "/mnt" in hidden
@@ -302,15 +309,43 @@ def test_the_sandbox_reopens_only_the_tools_installs(layout):
             "/home/u/.aws/installs/a/b", "/home/u/.config/rarebit/installs/a/b",
             f"{mise}"]
     roots = agents.tool_read_roots(dirs, home, agents.hidden_paths(layout, 3, home))
-    # only each tool's version folder (python's lib sits next to its bin): nothing outside home, never home or
-    # a parent of it, no other folder under home, nothing relative, nothing in or around a hidden path
-    assert roots == [f"{mise}/helm/4.3.2", f"{mise}/pre-commit/4.7.0", f"{mise}/python/3.14.10", f"{mise}/uv/0.13.8"]
+    # only each tool's own folder (python's version alias 3.14 sits next to 3.14.10): nothing outside home, never
+    # home, the installs folder or a parent of them, no other folder under home, nothing relative, nothing in or
+    # around a hidden path
+    assert roots == [f"{mise}/helm", f"{mise}/pre-commit", f"{mise}/python", f"{mise}/uv"]
     box = agents.agent_settings(layout, 3, home, dirs)["sandbox"]["filesystem"]
     assert box["allowRead"] == roots
     assert not any(r == str(home) or str(home).startswith(r + "/") for r in box["allowRead"])
     # what's hidden stays hidden: no re-opened folder lies inside a hidden one, or contains one
     for r in box["allowRead"]:
         assert not any(r == h or r.startswith(h + "/") or h.startswith(r + "/") for h in box["denyRead"]), r
+
+
+@pytest.mark.skipif(not POSIX, reason="symlinks as on the agents' Linux machine")
+def test_a_tool_folder_that_is_a_link_is_not_reopened(tmp_path):
+    home = tmp_path / "operator"
+    installs = home / ".local" / "share" / "mise" / "installs"
+    (installs / "uv" / "1.0" / "bin").mkdir(parents=True)
+    (home / ".pyenv" / "3.14" / "bin").mkdir(parents=True)
+    (installs / "python").symlink_to(home / ".pyenv")
+    dirs = [str(installs / "uv" / "1.0" / "bin"), str(installs / "python" / "3.14" / "bin")]
+    assert agents.tool_read_roots(dirs, home) == [str(installs / "uv")]
+
+
+@pytest.mark.skipif(not POSIX, reason="symlinks as on the agents' Linux machine")
+def test_the_sandbox_reopens_a_tools_plugins_only_when_they_are_a_plain_folder(layout, tmp_path):
+    home = tmp_path / "operator"
+    plugins = home / ".tflint.d" / "plugins"
+    assert agents.plugin_read_roots(home) == []  # none on this machine
+    plugins.mkdir(parents=True)
+    assert agents.plugin_read_roots(home) == [str(plugins)]
+    assert agents.agent_settings(layout, 3, home)["sandbox"]["filesystem"]["allowRead"] == [str(plugins)]
+    assert agents.plugin_read_roots(home, [str(home / ".tflint.d")]) == []  # inside a hidden path
+    assert agents.plugin_read_roots(home, [str(plugins / "secret")]) == []  # around one
+    shutil.rmtree(plugins)
+    (home / ".aws").mkdir()
+    plugins.symlink_to(home / ".aws")  # a link would re-open what it points at
+    assert agents.plugin_read_roots(home) == []
 
 
 def test_the_prompt_tells_agents_how_to_run_commands():
