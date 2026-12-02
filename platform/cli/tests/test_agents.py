@@ -288,6 +288,35 @@ def test_sandbox_settings(layout):
     assert "/mnt" in box["filesystem"]["denyRead"]
     assert "blockReadsOutsideWorkingDirectories" not in s  # a top-level key does nothing
     assert s["permissions"]["blockReadsOutsideWorkingDirectories"] is True
+    assert box["filesystem"]["allowRead"] == []  # no tools given, nothing re-opened
+
+
+def test_the_sandbox_reopens_only_the_tools_installs(layout):
+    home = Path("/home/u")
+    mise = "/home/u/.local/share/mise/installs"
+    dirs = [f"{mise}/python/3.14.10/bin", f"{mise}/helm/4.3.2/linux-amd64", f"{mise}/uv/0.13.8/.mise-bins",
+            f"{mise}/pre-commit/4.7.0", f"{mise}/pre-commit/4.7.0", "/usr/local/bin", "/home/u/tools/bin", "/home/u",
+            "relative/bin", "/home/other/bin",
+            # the review's cases: `..` back to home or above it, and folders that hold credentials
+            "/home/u/.local/..", "/home/u/../u", "/home/u/.local/../..", f"{mise}/../../../..", f"{mise}/x/../..",
+            "/home/u/.aws/installs/a/b", "/home/u/.config/rarebit/installs/a/b",
+            f"{mise}"]
+    roots = agents.tool_read_roots(dirs, home, agents.hidden_paths(layout, 3, home))
+    # only each tool's version folder (python's lib sits next to its bin): nothing outside home, never home or
+    # a parent of it, no other folder under home, nothing relative, nothing in or around a hidden path
+    assert roots == [f"{mise}/helm/4.3.2", f"{mise}/pre-commit/4.7.0", f"{mise}/python/3.14.10", f"{mise}/uv/0.13.8"]
+    box = agents.agent_settings(layout, 3, home, dirs)["sandbox"]["filesystem"]
+    assert box["allowRead"] == roots
+    assert not any(r == str(home) or str(home).startswith(r + "/") for r in box["allowRead"])
+    # what's hidden stays hidden: no re-opened folder lies inside a hidden one, or contains one
+    for r in box["allowRead"]:
+        assert not any(r == h or r.startswith(h + "/") or h.startswith(r + "/") for h in box["denyRead"]), r
+
+
+def test_the_prompt_tells_agents_how_to_run_commands():
+    text = (ROOT / agents.PROMPT_FILE).read_text(encoding="utf-8")
+    assert "one command per call" in text and "A refusal applies to that" in text
+    assert "`git add -A`" in text  # the sandbox's placeholders: add files by name
 
 
 NEVER = ["Bash(git push *)", "Bash(gh *)", "Bash(aws *)", "Bash(kubectl *)", "Bash(terraform *)", "Bash(terragrunt *)",
@@ -410,6 +439,7 @@ def repo_pair(tmp_path):
     wt.parent.mkdir(parents=True)
     subprocess.run(["git", "clone", "-q", str(lay.mirror), str(wt)], check=True, env=env)
     subprocess.run(["git", "switch", "-qc", "agent/issue-3"], cwd=wt, check=True, env=env)
+    agents.record_clone(lay, 3)  # as make_clone does
     return lay, wt
 
 
@@ -439,13 +469,93 @@ def test_a_protected_path_or_another_author_is_caught_after_fetch(repo_pair):
     assert any("protected" in p for p in problems) and any("not made by the agent" in p for p in problems)
 
 
-def test_borrowed_objects_or_a_replaced_git_dir_are_refused(repo_pair):
+def _redirect(kind: str, lay: agents.Layout, wt: Path, elsewhere: Path) -> None:
+    """One way a clone could make plat's git read refs, objects or config from somewhere else."""
+    g = wt / ".git"
+    if kind == "alternates":
+        (g / "objects" / "info").mkdir(parents=True, exist_ok=True)
+        (g / "objects" / "info" / "alternates").write_text(f"{elsewhere}/.git/objects\n")
+    elif kind == "commondir":  # the review's bypass: alternates in a folder commondir names, past the placeholder
+        fake = wt / "fake"
+        (fake / "objects" / "info").mkdir(parents=True)
+        (fake / "objects" / "info" / "alternates").write_text(f"{elsewhere}/.git/objects\n")
+        (g / "objects" / "info").mkdir(parents=True, exist_ok=True)
+        (g / "objects" / "info" / "alternates").write_bytes(b"")  # the sandbox's empty placeholder
+        (g / "commondir").write_text(str(fake) + "\n")
+    elif kind == "gitdir":
+        (g / "gitdir").write_text(str(elsewhere / ".git") + "\n")
+    elif kind == "objects-symlink":
+        shutil.move(str(g / "objects"), str(wt / "moved-objects"))
+        (g / "objects").symlink_to(wt / "moved-objects")
+    elif kind == "info-symlink":
+        (g / "objects" / "info").mkdir(parents=True, exist_ok=True)
+        shutil.move(str(g / "objects" / "info"), str(wt / "moved-info"))
+        (g / "objects" / "info").symlink_to(wt / "moved-info")
+    elif kind == "config":
+        with (g / "config").open("a", encoding="utf-8") as f:
+            f.write("[uploadpack]\n\thideRefs = refs/heads\n")
+    elif kind == "no-record":
+        agents.config_record(lay, 3).unlink()
+    elif kind == "gitfile":  # .git replaced by a file that points elsewhere
+        shutil.rmtree(g)
+        (wt / ".git").write_text(f"gitdir: {elsewhere}/.git\n")
+    elif kind == "git-symlink":
+        shutil.rmtree(g)
+        (wt / ".git").symlink_to(elsewhere / ".git")
+
+
+@pytest.mark.skipif(not POSIX, reason="symlinks and git's redirects as on the agents' Linux machine")
+@pytest.mark.parametrize("kind,why", [
+    ("alternates", "borrows objects from elsewhere"), ("commondir", "has commondir"), ("gitdir", "has gitdir"),
+    ("objects-symlink", "its objects is a symlink"), ("info-symlink", "its objects/info is a symlink"),
+    ("config", "config changed since plat made the clone"), ("no-record", "no record of its .git/config"),
+    ("gitfile", "own .git directory"), ("git-symlink", "own .git directory"),
+])
+def test_a_clone_that_points_git_elsewhere_is_refused(repo_pair, tmp_path, kind, why):
     lay, wt = repo_pair
     agent_commit(wt, "apps/x.ts", "x\n")
-    (wt / ".git" / "objects" / "info").mkdir(parents=True, exist_ok=True)
-    (wt / ".git" / "objects" / "info" / "alternates").write_text("/elsewhere/objects\n")
-    with pytest.raises(agents.AgentError, match="alternates"):
+    elsewhere = tmp_path / "elsewhere"
+    subprocess.run(["git", "init", "-q", str(elsewhere)], check=True, env=agents.git_env())
+    assert len(agents.fetch_agent_branch(lay, 3)) == 40  # the clean clone is fine
+    _redirect(kind, lay, wt, elsewhere)
+    with pytest.raises(agents.AgentError, match=why):
         agents.fetch_agent_branch(lay, 3)
+
+
+def test_a_clone_gets_an_empty_cache_not_a_copy_of_the_operators(repo_pair, tmp_path):
+    lay, _ = repo_pair
+    operator = tmp_path / "operator-home"
+    (operator / ".cache" / "pre-commit").mkdir(parents=True)
+    (operator / ".cache" / "pre-commit" / "db.db").write_text("paths under the operator's home")
+    wt = agents.make_clone(lay, 7, operator)
+    assert (wt / "README.md").is_file()
+    assert lay.cache(7).is_dir() and list(lay.cache(7).iterdir()) == []
+    assert agents.config_record(lay, 7).is_file()  # the digest its later fetch is checked against
+
+
+def test_the_sandboxs_empty_alternates_placeholder_borrows_nothing(repo_pair):
+    lay, wt = repo_pair
+    agent_commit(wt, "apps/x.ts", "x\n")
+    info = wt / ".git" / "objects" / "info"
+    info.mkdir(parents=True, exist_ok=True)
+    (info / "alternates").write_bytes(b"")  # what Claude Code's sandbox leaves in every clone
+    (info / ".claude-sandbox-noreplace").mkdir()
+    assert len(agents.fetch_agent_branch(lay, 3)) == 40
+
+
+@pytest.mark.parametrize("kind", ["path", "relative", "whitespace", "dir", "symlink"])
+def test_anything_but_an_empty_alternates_file_borrows(tmp_path, kind):
+    if kind == "symlink" and not POSIX:
+        pytest.skip("symlinks need POSIX")
+    alternates = tmp_path / "alternates"
+    assert agents.borrows_objects(alternates) is False  # none at all
+    {"path": lambda: alternates.write_text("/elsewhere/objects\n"),
+     "relative": lambda: alternates.write_text("\n../../other/.git/objects"),
+     "whitespace": lambda: alternates.write_bytes(b" "),
+     "dir": lambda: alternates.mkdir(),
+     # a symlink to an empty file passes every other test, and its target can change after the check
+     "symlink": lambda: ((tmp_path / "empty").write_bytes(b""), alternates.symlink_to(tmp_path / "empty"))}[kind]()
+    assert agents.borrows_objects(alternates) is True
 
 
 def test_a_missing_branch_is_refused(repo_pair):
@@ -763,6 +873,8 @@ def test_a_failed_publish_is_that_agents_alone(tmp_path):
     errors = {a["issue"]: a["error"] for a in run["agents"]}
     assert errors[1].startswith("not published") and errors[2] == errors[3] == ""
     assert sorted(p.name for p in work.glob("published-*")) == ["published-2", "published-3"]
+    # every agent's settings got the tools on its PATH, so its sandbox can read their installs
+    assert [(work / f"tool-dirs-{n}").read_text() for n in (1, 2, 3)] == ["/opt/fake-tools/bin"] * 3
 
 
 @pytest.fixture
