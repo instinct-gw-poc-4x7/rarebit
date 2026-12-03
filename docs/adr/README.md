@@ -19,7 +19,7 @@ One decision per record. An accepted ADR is never edited; a reversal is a new AD
 
 | Area | Decisions | Tour |
 |---|---|---|
-| CI and runners | 0005, 0043, 0044, 0061–0065, 0067, 0103, 0104, 0119 | [01](../tour/01-ci-golden-path.md), [02](../tour/02-ci-runners.md) |
+| CI and runners | 0005, 0043, 0044, 0061–0065, 0067, 0103, 0104, 0119, 0120 | [01](../tour/01-ci-golden-path.md), [02](../tour/02-ci-runners.md) |
 | Infrastructure as code | 0001, 0002, 0032–0042, 0046, 0047 | [03](../tour/03-infrastructure-as-code.md) |
 | Runtime on EKS | 0048, 0049, 0070–0073, 0075, 0109, 0118 | [04](../tour/04-runtime-on-eks.md) |
 | GitOps, promotion and previews | 0045, 0051, 0057, 0058, 0060, 0080–0086 | [05](../tour/05-gitops-promotion-previews.md) |
@@ -37,7 +37,7 @@ One decision per record. An accepted ADR is never edited; a reversal is a new AD
 | [0002](0002-cli-credentials-aws-login.md) | Short-lived CLI credentials with `aws login`, no access keys | accepted |
 | [0003](0003-tool-versions-with-mise.md) | Pin tool versions in one place with mise | accepted |
 | [0004](0004-llm-provider-claude-api.md) | Use the Claude API for LLM features, Haiku for volume and Sonnet for curation | accepted |
-| [0005](0005-ci-runner-fleets-by-job-class.md) | Route CI jobs to a runner fleet by job class | accepted; the class `gate` added to `github_only` by 0043, the cache rule made stricter by 0044, the 10-minute queue rule of the runner policy check narrowed by 0067, and the `e2e` class on Linux moved to Incredibuild by 0119 |
+| [0005](0005-ci-runner-fleets-by-job-class.md) | Route CI jobs to a runner fleet by job class | accepted; the class `gate` added to `github_only` by 0043, the cache rule made stricter by 0044, the 10-minute queue rule of the runner policy check narrowed by 0067, the `e2e` class on Linux moved to Incredibuild by 0119, and on Windows by 0120 |
 | [0006](0006-agent-permission-gate.md) | Gate aws and gh api calls with an allowlist hook, not ask rules | accepted |
 | [0007](0007-infra-changes-by-human-approval.md) | Infra-changing commands run with a human's approval of the exact command | accepted |
 | [0008](0008-hebrew-normalization-without-icu.md) | Normalize Hebrew with generated Unicode tables, not ICU | accepted |
@@ -93,7 +93,7 @@ One decision per record. An accepted ADR is never edited; a reversal is a new AD
 | [0058](0058-services-keep-their-workloads-when-their-application-goes.md) | The services ApplicationSet keeps a service's workloads when its Application goes, as the platform set does | accepted |
 | [0059](0059-servicemonitor-in-the-workloads-sync-wave.md) | A service's ServiceMonitor syncs in the same wave as its workload | accepted |
 | [0060](0060-retried-syncs-take-the-latest-commit.md) | A retried sync takes the latest commit (`retry.refresh`) | accepted |
-| [0061](0061-ci-builds-scans-and-pushes-the-images.md) | CI builds, scans and pushes each changed service's image, taking its AWS role through OIDC with no third-party action | accepted; which services superseded by 0102 |
+| [0061](0061-ci-builds-scans-and-pushes-the-images.md) | CI builds, scans and pushes each changed service's image, taking its AWS role through OIDC with no third-party action | accepted; which services superseded by 0102; the push loads the image only with the build job's hash since 0120 |
 | [0062](0062-terraform-plans-and-infracost-on-pull-requests.md) | Pull requests that change infra/ get a Terraform plan and an Infracost estimate as one comment each, from a read-only role | accepted |
 | [0063](0063-dependency-updates-with-renovate.md) | Dependency updates come from Renovate, with a 7-day minimum release age | accepted |
 | [0064](0064-native-code-built-on-linux-windows-and-macos.md) | CI builds and tests the C++ code on Linux, Windows and macOS, each with its own CMake preset | accepted; macOS on pull requests superseded by 0103, native's Linux runner by 0104 |
@@ -118,7 +118,7 @@ One decision per record. An accepted ADR is never edited; a reversal is a new AD
 | [0100](0100-alerts-from-git-with-alertmanager-and-a-burn-rate-slo.md) | Alerts come from git as PrometheusRules, are unit-tested offline, and go through Alertmanager to one Slack channel; the game's first SLO alerts on its budget burn | accepted; its NetworkPolicy risk in prod closed by 0108; the webhook's Secret made by hand and `Watchdog` going nowhere superseded by 0110; its minimum-traffic follow-up settled by 0113 |
 | [0101](0101-the-game-scales-on-players-with-keda.md) | The game scales on its players per pod with KEDA, and the chart leaves replicas to it | accepted; the operator's rights on every APIService and webhook as an accepted risk superseded by 0105; the metrics server as one pod superseded by 0112; no replicas before the cluster serves KEDA's kind superseded by 0107 |
 | [0102](0102-new-services-from-one-template-found-by-their-folders.md) | New services come from one template with `plat new-service`, and the platform finds services by their folders | accepted |
-| [0103](0103-macos-builds-on-main-not-on-pull-requests.md) | The macOS build runs on `main` and in manual runs, not on pull requests: GitHub's macOS pool drops jobs, and a red build on `main` opens an issue | accepted |
+| [0103](0103-macos-builds-on-main-not-on-pull-requests.md) | The macOS build runs on `main` and in manual runs, not on pull requests: GitHub's macOS pool drops jobs, and a red build on `main` opens an issue | accepted; its report job renamed `report-on-main` and widened to `e2e-fake` by 0120 |
 | [0104](0104-incredibuild-for-checks-past-the-break-even.md) | A Linux check runs on Incredibuild when its median on GitHub-hosted runners is past the break-even (about 90 s): `validator` stays, `native` moves to GitHub-hosted | accepted |
 | [0105](0105-keda-operator-fenced-by-a-native-admission-policy.md) | KEDA's operator is fenced by a native admission policy: only its own APIService's and webhook's CA, and no Jobs | accepted |
 | [0106](0106-autoscaled-websocket-services-surge-every-pod-at-once.md) | An autoscaled WebSocket service rolls out every new pod at once (maxSurge 100%) | accepted |
@@ -134,3 +134,4 @@ One decision per record. An accepted ADR is never edited; a reversal is a new AD
 | [0117](0117-tflint-fails-in-an-agents-session-and-ci-runs-it.md) | `tflint` fails in an agent's session, stays on, and CI's run of it is the one that counts | accepted |
 | [0118](0118-prod-starts-its-own-nightly-teardown.md) | Prod starts its own nightly teardown: a CronJob in the cluster runs teardown.yml through a GitHub App, and GitHub's schedule stays as a second trigger | accepted |
 | [0119](0119-browser-tests-play-the-whole-stack-on-incredibuild-linux.md) | The browser tests (Playwright) play the whole local stack as two players on Chromium, Firefox and WebKit, and on Linux they run on Incredibuild | accepted |
+| [0120](0120-browser-tests-on-windows-and-macos-play-a-fake-game.md) | On Windows and macOS the browser tests play a fake game server (`tests/fake-game`), Linux plays both as the drift check, Windows runs on Incredibuild and macOS on `main` only | accepted |
