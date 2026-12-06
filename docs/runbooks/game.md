@@ -53,7 +53,7 @@
    redis-cli --scan --pattern 'rb:lease:*'        # who is advancing what (value = pod id)
    ```
 3. Which pod holds which connection: `redis-cli CLIENT LIST | grep rarebit-game` (each is named `rarebit-game:<pod>`, `...:sub` or `...:pub`).
-4. One room: `redis-cli GET rb:room:<CODE>`. It's JSON: `phase`, `round`, `deadline` (epoch ms, Redis's clock), `notice`, the players.
+4. One room: `redis-cli GET rb:room:<CODE>`. It's JSON: `phase`, `round`, `deadline` (epoch ms, Redis's clock), `notice`, the players; an ended room's `rematch` is the new game with the same players: its code and who moved (ADR 0123).
 5. Metrics (PromQL):
    - `sum(rate(game_redis_errors_total[5m]))` rising;
    - `min(game_draining) == 1`: every pod is draining;
@@ -93,6 +93,7 @@ The p95 of answer acknowledgement has been over 250 ms for 10 minutes. The ackno
 | A room stuck with a lease held by a dead pod | Wait 15 s: the lease expires and another pod takes it. If it doesn't, check that some pod is ready. |
 | Validator down | Fix the validator; nothing to do in the game. |
 | A game played one round more than `MAX_ROUNDS` | Expected only while pods from before ADR 0121 and after it sweep rooms together (the first rollout of that change): an old pod starts a round from the last round's results pause. The extra round ends the game normally. Outside such a rollout it's a bug in the end check (`isGameOver` in `apps/game/src/engine.ts`). |
+| The end screen's "משחק חוזר עם אותם שחקנים" (a new game with the same players) shows "unavailable" about 12 s after the tap | Pods from before ADR 0123 never answer `room:rematch` (only while that change rolls out). Otherwise Redis errors (`game_redis_errors_total`), or `busy`: five lost races in a row on one ended room | Wait for the rollout; Redis, as above. Players can still open a room and share its code. `game_rematches_total` shows rematches going through |
 | `exec: "/bin/sh": ... no such file or directory` at container start, or `FailedPreStopHook` | Something runs a shell in an image that has none (ADR 0022): a shell-form command, an `exec` probe or a shell `preStop`. Use `httpGet` probes, and exec form for any command; for a command health check, `/nodejs/bin/node /app/dist/check-ready.js`. |
 | `Cannot use import statement outside a module`, or `ERR_MODULE_NOT_FOUND` at start | The image is missing `package.json` (its `"type": "module"`) or a production dependency: an image not built from `apps/game/Dockerfile` as committed. Rebuild it. |
 | Pods killed during rollouts without `server:draining` reaching players (no `"msg":"draining"` in the log before the pod went) | The server isn't PID 1 (a wrapper such as `npm start` or a shell is in between), or `terminationGracePeriodSeconds` is shorter than the drain (apps/game/README.md → Shutdown). |
