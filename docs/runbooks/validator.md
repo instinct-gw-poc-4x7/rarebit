@@ -115,3 +115,4 @@ In a shared environment a human runs them or approves the exact command (CLAUDE.
 - `make check` runs the word-list check on every data change, before the loader ever sees it.
 - The migrate Job will run before each rollout (ADR 0014, a follow-up with the chart), so new pods never start against an unmigrated schema; readiness also refuses a schema older than the image.
 - The alerts above, each linked to its section (ADR 0100).
+- A warning log line, `typo search hit its candidate cap`, means a category and first letter has more entries in one length band than `VALIDATOR_FUZZY_CANDIDATES` (default 500). The typo match and "did you mean" cut that band alphabetically and never compare the rest, so a correct typo of a late entry is reported as unknown. Raise the cap (limit 5000) or narrow the query in `store.FuzzyCandidates` (#291). It logs once per category and letter per process.
