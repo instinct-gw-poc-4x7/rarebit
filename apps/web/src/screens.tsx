@@ -3,7 +3,7 @@
 import { useRef, useState, type FormEvent } from "react";
 import { remainingMs } from "./clock";
 import type { GameConnection } from "./connection";
-import { T, errorText, verdictText } from "./copy";
+import { T, errorText, resultsAnnouncement, verdictText } from "./copy";
 import { basePath, joinLink, normalizeCode } from "./location";
 import { isFinalResults } from "./phase";
 import { MAX_PLAYERS, MIN_PRIVATE_PLAYERS, ROOM_CODE, type PublicPlayer, type RoomSnapshot } from "./protocol";
@@ -499,6 +499,10 @@ export function Results(props: ScreenProps) {
       <div className="sheet-body">
         <h1 className="display title">{T.resultsTitle(r?.round ?? room.round)}</h1>
         {final ? <p className="lead">{T.lastRound}</p> : null}
+        {/* Read out when the results appear: the player's own answer, its verdict and points. */}
+        <p className="sr-only" role="status">
+          {r ? resultsAnnouncement(r.answers, props.state.seat?.playerId) : ""}
+        </p>
         {r ? (
           <ul className="results">
             {r.answers.map((a) => {
