@@ -116,6 +116,22 @@ export const T = {
 } as const;
 
 /** A result line's verdict as a mark and a word: never by color alone. */
+/**
+ * One line for a screen reader: the player's own answer, how it was judged and the points. Empty
+ * when the player has no line in the results (a spectator, or someone who joined late).
+ */
+export function resultsAnnouncement(
+  answers: readonly (Pick<ResultLine, "playerId" | "answer" | "verdict" | "final" | "points" | "strike">)[],
+  playerId: string | undefined,
+): string {
+  const mine = answers.find((a) => a.playerId === playerId);
+  if (!mine) return "";
+  const { word } = verdictText(mine);
+  const parts = [mine.answer, word];
+  if (!mine.strike && mine.points > 0) parts.push(`+${mine.points}`);
+  return parts.filter(Boolean).join(", ");
+}
+
 export function verdictText(line: Pick<ResultLine, "verdict" | "final">): { mark: string; word: string } {
   switch (line.verdict) {
     case "valid":
