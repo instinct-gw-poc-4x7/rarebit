@@ -3,6 +3,7 @@ package validate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -198,5 +199,34 @@ func TestEdits(t *testing.T) {
 		if got := edits([]rune(tt.a), []rune(tt.b)); got != tt.want {
 			t.Errorf("edits(%q, %q) = %d, want %d", tt.a, tt.b, got, tt.want)
 		}
+	}
+}
+
+func TestBandFullHook(t *testing.T) {
+	store := &fakeStore{words: map[string][]string{"country": {"פריז", "פרגוואי"}}}
+	var got []string
+	v := New(store, 64, 2)
+	v.BandFull = func(category, letter string, limit int) {
+		got = append(got, fmt.Sprintf("%s/%s/%d", category, letter, limit))
+	}
+	// "פאריז" is a typo of "פריז". The band holds only one of the two entries, so the
+	// cap is not reached and the hook stays quiet.
+	if _, err := v.Validate(context.Background(), "country", "פ", "פאריז"); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("hook called for a band under the cap: %v", got)
+	}
+	// With room for two entries and three in the band, it fires.
+	store.words["country"] = []string{"פריז", "פרגו", "פרוט"}
+	if _, err := v.Validate(context.Background(), "country", "פ", "פאריז"); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) == 0 || got[0] != "country/פ/2" {
+		t.Fatalf("hook = %v, want country/פ/2", got)
+	}
+	// No hook set: a full band must not panic.
+	if _, err := New(store, 64, 2).Validate(context.Background(), "country", "פ", "פאריז"); err != nil {
+		t.Fatal(err)
 	}
 }
