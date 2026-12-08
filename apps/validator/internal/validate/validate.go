@@ -82,6 +82,11 @@ type Validator struct {
 	store           Store
 	maxRunes        int
 	fuzzyCandidates int
+
+	// BandFull, if set, is called when a typo search got as many candidates as the cap allows.
+	// The cut is alphabetical and made before any distance is computed, so entries past it are
+	// never compared: a sign the cap is too low for this word list (VALIDATOR_FUZZY_CANDIDATES).
+	BandFull func(category, letter string, limit int)
 }
 
 // New returns a Validator. maxRunes caps the answer length; fuzzyCandidates caps the typo search.
@@ -134,7 +139,7 @@ func (v *Validator) Validate(ctx context.Context, category, letter, answer strin
 		}
 	}
 	if letters >= minFuzzyLetters {
-		candidates, err := v.store.FuzzyCandidates(ctx, category, letter, letters-1, letters+1, v.fuzzyCandidates)
+		candidates, err := v.candidates(ctx, category, letter, letters-1, letters+1)
 		if err != nil {
 			return Outcome{}, err
 		}
@@ -149,6 +154,15 @@ func (v *Validator) Validate(ctx context.Context, category, letter, answer strin
 		}
 	}
 	return Outcome{Result: Unknown, Key: key}, nil
+}
+
+// candidates fetches the typo candidates and reports a band that filled the cap.
+func (v *Validator) candidates(ctx context.Context, category, letter string, minLen, maxLen int) ([]Candidate, error) {
+	c, err := v.store.FuzzyCandidates(ctx, category, letter, minLen, maxLen, v.fuzzyCandidates)
+	if err == nil && v.BandFull != nil && len(c) >= v.fuzzyCandidates {
+		v.BandFull(category, letter, v.fuzzyCandidates)
+	}
+	return c, err
 }
 
 func valid(word, match, key string) Outcome {
@@ -180,7 +194,7 @@ func (v *Validator) Suggest(ctx context.Context, category, letter, answer string
 	if len(key) == minSuggestLetters {
 		limit = 1
 	}
-	candidates, err := v.store.FuzzyCandidates(ctx, category, letter, len(key)-limit, len(key)+limit, v.fuzzyCandidates)
+	candidates, err := v.candidates(ctx, category, letter, len(key)-limit, len(key)+limit)
 	if err != nil {
 		return "", err
 	}
