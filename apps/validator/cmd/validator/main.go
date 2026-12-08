@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"sync"
 	"syscall"
 	"time"
 
@@ -111,8 +112,16 @@ func serve(ctx context.Context, stopSignals func(), cfg config.Config, log *slog
 		}
 	}()
 
+	v := validate.New(db, cfg.MaxAnswerRunes, cfg.FuzzyCandidates)
+	var warned sync.Map // one warning per category and letter, not one per answer
+	v.BandFull = func(category, letter string, limit int) {
+		if _, seen := warned.LoadOrStore(category+"/"+letter, true); !seen {
+			log.Warn("typo search hit its candidate cap: entries past it are never compared",
+				"category", category, "letter", letter, "limit", limit, "env", "VALIDATOR_FUZZY_CANDIDATES")
+		}
+	}
 	api := server.New(server.Options{
-		Validator: validate.New(db, cfg.MaxAnswerRunes, cfg.FuzzyCandidates),
+		Validator: v,
 		Catalog:   db,
 		Ready:     db,
 		Log:       log,
